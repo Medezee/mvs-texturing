@@ -7,8 +7,10 @@
  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
  */
 
+#include <exception>
 #include <iostream>
 #include <fstream>
+#include <string>
 #include <vector>
 #include <tbb/task_arena.h>
 #include <omp.h>
@@ -17,6 +19,8 @@
 #include <util/system.h>
 #include <util/file_system.h>
 #include <mve/mesh_io_ply.h>
+
+#include <util/exception.h>
 
 #include "tex/util.h"
 #include "tex/timer.h"
@@ -54,6 +58,7 @@ int main(int argc, char **argv) {
     } else {
         std::cout << "Careful! Temporary directory \"tmp\" exists within the destination directory." << std::endl;
     }
+    conf.settings.patch_storage_dir = tmp_dir;
 
     // Set the number of threads to use.
     tbb::task_arena arena(conf.num_threads > 0 ? conf.num_threads : tbb::this_task_arena::max_concurrency());
@@ -153,6 +158,7 @@ int main(int argc, char **argv) {
         std::cout << "done." << std::endl;
     }
 
+    try {
     tex::TextureAtlases texture_atlases;
     {
         /* Create texture patches and adjust them. */
@@ -168,6 +174,7 @@ int main(int argc, char **argv) {
             timer.measure("Running global seam leveling");
         } else {
             ProgressCounter texture_patch_counter("Calculating validity masks for texture patches", texture_patches.size());
+            std::string failure;
             #pragma omp parallel for schedule(dynamic)
 #if !defined(_MSC_VER)
             for (std::size_t i = 0; i < texture_patches.size(); ++i) {
@@ -176,10 +183,24 @@ int main(int argc, char **argv) {
 #endif
                 texture_patch_counter.progress<SIMPLE>();
                 TexturePatch::Ptr texture_patch = texture_patches[i];
-                std::vector<math::Vec3f> patch_adjust_values(texture_patch->get_faces().size() * 3, math::Vec3f(0.0f));
-                texture_patch->adjust_colors(patch_adjust_values);
+                try {
+                    texture_patch->load_buffers();
+                    std::vector<math::Vec3f> patch_adjust_values(texture_patch->get_faces().size() * 3, math::Vec3f(0.0f));
+                    texture_patch->adjust_colors(patch_adjust_values);
+                    texture_patch->save_buffers();
+                    texture_patch->release_buffers();
+                } catch (std::exception const & exception) {
+                    texture_patch->release_buffers();
+                    #pragma omp critical (patch_adjust)
+                    {
+                        if (failure.empty())
+                            failure = exception.what();
+                    }
+                }
                 texture_patch_counter.inc();
             }
+            if (!failure.empty())
+                throw util::Exception(failure);
             timer.measure("Calculating texture patch validity masks");
         }
 
@@ -193,7 +214,7 @@ int main(int argc, char **argv) {
         std::cout << "Generating texture atlases:" << std::endl;
 
         bool grayscale = texture_views.front().is_grayscale();
-        tex::generate_texture_atlases(&texture_patches, conf.settings, &texture_atlases, type, grayscale);
+        tex::generate_texture_atlases(&texture_patches, conf.settings, &texture_atlases, type, grayscale, conf.out_prefix);
     }
 
     /* Create and write out obj model. */
@@ -224,7 +245,8 @@ int main(int argc, char **argv) {
             tex::VertexProjectionInfos vertex_projection_infos; // Will only be written
             tex::generate_texture_patches(graph, mesh, mesh_info, &texture_views,
                 conf.settings, &vertex_projection_infos, &texture_patches);
-            tex::generate_texture_atlases(&texture_patches, conf.settings, &texture_atlases, type, false);
+            tex::generate_texture_atlases(&texture_patches, conf.settings, &texture_atlases, type, false,
+                conf.out_prefix + "_view_selection");
         }
 
         std::cout << "Building debug objmodel:" << std::endl;
@@ -244,4 +266,8 @@ int main(int argc, char **argv) {
     util::fs::rmdir(tmp_dir.c_str());
 
     return EXIT_SUCCESS;
+    } catch (std::exception const & exception) {
+        std::cerr << "Texturing failed: " << exception.what() << std::endl;
+        return EXIT_FAILURE;
+    }
 }

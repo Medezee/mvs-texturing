@@ -7,7 +7,11 @@
  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
  */
 
+#include <cmath>
+#include <string>
+
 #include <math/accum.h>
+#include <util/exception.h>
 
 #include "progress_counter.h"
 #include "texturing.h"
@@ -19,16 +23,15 @@ TEX_NAMESPACE_BEGIN
 
 math::Vec3f
 mean_color_of_edge_point(std::vector<EdgeProjectionInfo> const & edge_projection_infos,
-    std::vector<TexturePatch::Ptr> const & texture_patches, float t) {
+    std::vector<TexturePatch::Ptr> const & texture_patches,
+    std::vector<std::vector<math::Vec3f> > const & projection_colors, std::size_t sample_index) {
 
-    assert(0.0f <= t && t <= 1.0f);
     math::Accum<math::Vec3f> color_accum(math::Vec3f(0.0f));
 
-    for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos) {
-        TexturePatch::Ptr texture_patch = texture_patches[edge_projection_info.texture_patch_id];
+    for (std::size_t i = 0; i < edge_projection_infos.size(); ++i) {
+        TexturePatch::Ptr texture_patch = texture_patches[edge_projection_infos[i].texture_patch_id];
         if (texture_patch->get_label() == 0) continue;
-        math::Vec2f pixel = edge_projection_info.p1 * t + (1.0f - t) * edge_projection_info.p2;
-        math::Vec3f color = texture_patch->get_pixel_value(pixel);
+        math::Vec3f const & color = projection_colors[i][sample_index];
         if (std::isnan(color[0])) continue;
         color_accum.add(color, 1.0f);
     }
@@ -96,6 +99,28 @@ draw_line(math::Vec2f p1, math::Vec2f p2,
     }
 }
 
+struct EdgeSampleRequest {
+    std::size_t edge;
+    std::size_t projection;
+    std::size_t sample;
+    math::Vec2f pixel;
+};
+
+struct VertexSampleRequest {
+    std::size_t vertex;
+    std::size_t projection;
+    math::Vec2f pixel;
+};
+
+void
+note_local_failure(std::string * failure, std::string const & message) {
+    #pragma omp critical (local_samples)
+    {
+        if (failure->empty())
+            *failure = message;
+    }
+}
+
 struct Pixel {
     math::Vec2i pos;
     math::Vec3f const * color;
@@ -129,22 +154,103 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
         }
     }
 
-    std::vector<std::vector<Line> > lines(texture_patches->size());
-    std::vector<std::vector<Pixel> > pixels(texture_patches->size());
-    /* Sample edge colors. */
+    std::vector<std::size_t> sample_counts(edge_projection_infos.size());
+    std::vector<std::vector<std::vector<math::Vec3f>>> edge_sample_colors(edge_projection_infos.size());
     for (std::size_t i = 0; i < edge_projection_infos.size(); ++i) {
-        /* Determine sampling (ensure at least two samples per edge). */
         float max_length = 1;
         for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos[i]) {
             float length = (edge_projection_info.p1 - edge_projection_info.p2).norm();
             max_length = std::max(max_length, length);
         }
+        sample_counts[i] = static_cast<std::size_t>(std::ceil(max_length * 2.0f));
+        edge_colors[i].resize(sample_counts[i]);
+        edge_sample_colors[i].resize(edge_projection_infos[i].size());
+        for (std::size_t projection = 0; projection < edge_projection_infos[i].size(); ++projection) {
+            std::size_t const patch_id = edge_projection_infos[i][projection].texture_patch_id;
+            if (texture_patches->at(patch_id)->get_label() == 0)
+                continue;
+            edge_sample_colors[i][projection].resize(sample_counts[i]);
+        }
+    }
 
+    std::vector<std::vector<math::Vec3f> > vertex_sample_colors(num_vertices);
+    for (std::size_t i = 0; i < num_vertices; ++i) {
+        if (vertex_projection_infos[i].size() <= 1)
+            continue;
+        vertex_sample_colors[i].resize(vertex_projection_infos[i].size());
+    }
+
+    std::vector<std::vector<EdgeSampleRequest> > edge_requests(texture_patches->size());
+    std::vector<std::vector<VertexSampleRequest> > vertex_requests(texture_patches->size());
+    for (std::size_t i = 0; i < edge_projection_infos.size(); ++i) {
+        for (std::size_t projection = 0; projection < edge_projection_infos[i].size(); ++projection) {
+            EdgeProjectionInfo const & info = edge_projection_infos[i][projection];
+            if (texture_patches->at(info.texture_patch_id)->get_label() == 0)
+                continue;
+            for (std::size_t sample = 0; sample < sample_counts[i]; ++sample) {
+                float const t = static_cast<float>(sample) / (sample_counts[i] - 1);
+                EdgeSampleRequest request;
+                request.edge = i;
+                request.projection = projection;
+                request.sample = sample;
+                request.pixel = info.p1 * t + (1.0f - t) * info.p2;
+                edge_requests[info.texture_patch_id].push_back(request);
+            }
+        }
+    }
+    for (std::size_t i = 0; i < num_vertices; ++i) {
+        if (vertex_projection_infos[i].size() <= 1)
+            continue;
+        for (std::size_t projection = 0; projection < vertex_projection_infos[i].size(); ++projection) {
+            VertexProjectionInfo const & info = vertex_projection_infos[i][projection];
+            if (texture_patches->at(info.texture_patch_id)->get_label() == 0)
+                continue;
+            VertexSampleRequest request;
+            request.vertex = i;
+            request.projection = projection;
+            request.pixel = info.projection;
+            vertex_requests[info.texture_patch_id].push_back(request);
+        }
+    }
+
+    std::string failure;
+    #pragma omp parallel for schedule(dynamic)
+#if !defined(_MSC_VER)
+    for (std::size_t patch_id = 0; patch_id < texture_patches->size(); ++patch_id) {
+#else
+    for (std::int64_t patch_id = 0; patch_id < static_cast<std::int64_t>(texture_patches->size()); ++patch_id) {
+#endif
+        if (edge_requests[patch_id].empty() && vertex_requests[patch_id].empty())
+            continue;
+
+        TexturePatch::Ptr texture_patch = texture_patches->at(patch_id);
+        try {
+            texture_patch->load_buffers();
+            for (EdgeSampleRequest const & request : edge_requests[patch_id]) {
+                edge_sample_colors[request.edge][request.projection][request.sample]
+                    = texture_patch->get_pixel_value(request.pixel);
+            }
+            for (VertexSampleRequest const & request : vertex_requests[patch_id]) {
+                vertex_sample_colors[request.vertex][request.projection]
+                    = texture_patch->get_pixel_value(request.pixel);
+            }
+            texture_patch->release_buffers();
+        } catch (std::exception const & exception) {
+            texture_patch->release_buffers();
+            note_local_failure(&failure, exception.what());
+        }
+    }
+    if (!failure.empty())
+        throw util::Exception(failure);
+
+    std::vector<std::vector<Line> > lines(texture_patches->size());
+    std::vector<std::vector<Pixel> > pixels(texture_patches->size());
+    /* Sample edge colors. */
+    for (std::size_t i = 0; i < edge_projection_infos.size(); ++i) {
         std::vector<math::Vec3f> & edge_color = edge_colors[i];
-        edge_color.resize(std::ceil(max_length * 2.0f));
         for (std::size_t j = 0; j < edge_color.size(); ++j) {
-            float t = static_cast<float>(j) / (edge_color.size() - 1);
-            edge_color[j] = mean_color_of_edge_point(edge_projection_infos[i], *texture_patches, t);
+            edge_color[j] = mean_color_of_edge_point(edge_projection_infos[i],
+                *texture_patches, edge_sample_colors[i], j);
         }
 
         for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos[i]) {
@@ -162,10 +268,11 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
         if (projection_infos.size() <= 1) continue;
 
         math::Accum<math::Vec3f> color_accum(math::Vec3f(0.0f));
-        for (VertexProjectionInfo const & projection_info : projection_infos) {
+        for (std::size_t projection = 0; projection < projection_infos.size(); ++projection) {
+            VertexProjectionInfo const & projection_info = projection_infos[projection];
             TexturePatch::Ptr texture_patch = texture_patches->at(projection_info.texture_patch_id);
             if (texture_patch->get_label() == 0) continue;
-            math::Vec3f color = texture_patch->get_pixel_value(projection_info.projection);
+            math::Vec3f const & color = vertex_sample_colors[i][projection];
             if (color[0] <= 0.9 && color[1] <= 0.9 && color[2] <= 0.9 &&
                 color[0] >= 0.1 && color[1] >= 0.1 && color[2] >= 0.1) color_accum.add(color, 1.0f);
         }
@@ -189,28 +296,39 @@ local_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
     for (std::int64_t i = 0; i < texture_patches->size(); ++i) {
 #endif
         TexturePatch::Ptr texture_patch = texture_patches->at(i);
-        mve::FloatImage::Ptr image = texture_patch->get_image()->duplicate();
+        try {
+            texture_patch->load_buffers();
+            mve::FloatImage::Ptr image = texture_patch->get_image()->duplicate();
+            texture_patch->rebuild_blending_mask();
 
-        /* Apply colors. */
-        for (Pixel const & pixel : pixels[i]) {
-            texture_patch->set_pixel_value(pixel.pos, *pixel.color);
+            /* Apply colors. */
+            for (Pixel const & pixel : pixels[i]) {
+                texture_patch->set_pixel_value(pixel.pos, *pixel.color);
+            }
+
+            for (Line const & line : lines[i]) {
+                draw_line(line.from, line.to, *line.color, texture_patch);
+            }
+
+            texture_patch_counter.progress<SIMPLE>();
+
+            /* Only alter a small strip of texture patches originating from input images. */
+            if (texture_patch->get_label() != 0) {
+                texture_patch->prepare_blending_mask(STRIP_SIZE);
+            }
+
+            texture_patch->blend(image);
+            texture_patch->release_blending_mask();
+            texture_patch->save_buffers();
+            texture_patch->release_buffers();
+        } catch (std::exception const & exception) {
+            texture_patch->release_buffers();
+            note_local_failure(&failure, exception.what());
         }
-
-        for (Line const & line : lines[i]) {
-            draw_line(line.from, line.to, *line.color, texture_patch);
-        }
-
-        texture_patch_counter.progress<SIMPLE>();
-
-        /* Only alter a small strip of texture patches originating from input images. */
-        if (texture_patch->get_label() != 0) {
-            texture_patch->prepare_blending_mask(STRIP_SIZE);
-        }
-
-        texture_patch->blend(image);
-        texture_patch->release_blending_mask();
         texture_patch_counter.inc();
     }
+    if (!failure.empty())
+        throw util::Exception(failure);
 }
 
 TEX_NAMESPACE_END

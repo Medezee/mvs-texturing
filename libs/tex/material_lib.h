@@ -16,7 +16,13 @@
 struct Material {
     std::string name;
     mve::ImageBase::Ptr diffuse_map;
+    std::string diffuse_map_file;
 };
+
+/** Writes one atlas page and returns the map_Kd basename stored in the mtl file. */
+std::string
+save_material_map(std::string const & prefix, std::string const & material_name,
+    mve::ImageBase::Ptr image);
 
 /**
   * Class representing a material lib of and obj model.

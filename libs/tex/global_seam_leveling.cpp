@@ -9,7 +9,9 @@
 
 #include <map>
 #include <set>
+#include <string>
 
+#include <util/exception.h>
 #include <util/timer.h>
 #include <math/accum.h>
 #include <Eigen/SparseCore>
@@ -22,6 +24,36 @@
 TEX_NAMESPACE_BEGIN
 
 typedef Eigen::SparseMatrix<float> SpMat;
+
+struct SeamSample {
+    std::size_t patch_id;
+    int label;
+    math::Vec2f p1;
+    math::Vec2f p2;
+    math::Vec3f color;
+};
+
+struct SeamTerm {
+    std::size_t label1;
+    std::size_t label2;
+    std::vector<MeshEdge> edges;
+    std::vector<std::vector<SeamSample> > projections;
+};
+
+struct SampleRef {
+    std::size_t term;
+    std::size_t edge;
+    std::size_t sample;
+};
+
+void
+note_seam_failure(std::string * failure, std::string const & message) {
+    #pragma omp critical (seam_samples)
+    {
+        if (failure->empty())
+            *failure = message;
+    }
+}
 
 math::Vec3f
 sample_edge(TexturePatch::ConstPtr texture_patch, math::Vec2f p1, math::Vec2f p2) {
@@ -84,42 +116,33 @@ find_seam_edges_for_vertex_label_combination(UniGraph const & graph, mve::Triang
 }
 
 math::Vec3f
-calculate_difference(VertexProjectionInfos const & vertex_projection_infos,
-    mve::TriangleMesh::ConstPtr & mesh, std::vector<TexturePatch::Ptr> const &  texture_patches,
-    std::vector<MeshEdge> const & seam_edges, int label1, int label2) {
+calculate_difference(mve::TriangleMesh::ConstPtr & mesh, SeamTerm const & term) {
+    int const label1 = static_cast<int>(term.label1);
+    int const label2 = static_cast<int>(term.label2);
 
     assert(label1 != 0 && label2 != 0 && label1 < label2);
-    assert(!seam_edges.empty());
+    assert(!term.edges.empty());
 
     mve::TriangleMesh::VertexList const & vertices = mesh->get_vertices();
 
     math::Accum<math::Vec3f> color1_accum(math::Vec3f(0.0f));
     math::Accum<math::Vec3f> color2_accum(math::Vec3f(0.0f));
 
-    for (MeshEdge const & seam_edge : seam_edges) {
+    for (std::size_t edge_index = 0; edge_index < term.edges.size(); ++edge_index) {
+        MeshEdge const & seam_edge = term.edges[edge_index];
         math::Vec3f v1 = vertices[seam_edge.v1];
         math::Vec3f v2 = vertices[seam_edge.v2];
         float length = (v2 - v1).norm();
 
         assert(length != 0.0f);
 
-        std::vector<EdgeProjectionInfo> edge_projection_infos;
-        find_mesh_edge_projections(vertex_projection_infos, seam_edge, &edge_projection_infos);
-
         std::size_t num_samples = 0;
-
-        for (EdgeProjectionInfo const & edge_projection_info : edge_projection_infos) {
-            TexturePatch::Ptr texture_patch = texture_patches[edge_projection_info.texture_patch_id];
-            const int texture_patch_label = texture_patch->get_label();
-            if (texture_patch_label == label1 || texture_patch_label == label2) {
-                if (texture_patch_label == label1)
-                    color1_accum.add(sample_edge(texture_patch, edge_projection_info.p1, edge_projection_info.p2), length);
-
-                if (texture_patch_label == label2)
-                    color2_accum.add(sample_edge(texture_patch, edge_projection_info.p1, edge_projection_info.p2), length);
-
-                num_samples++;
-            }
+        for (SeamSample const & sample : term.projections[edge_index]) {
+            if (sample.label == label1)
+                color1_accum.add(sample.color, length);
+            if (sample.label == label2)
+                color2_accum.add(sample.color, length);
+            num_samples++;
         }
         assert(num_samples == 2);
     }
@@ -207,9 +230,9 @@ global_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
     SpMat Gamma(Gamma_rows, x_rows);
     Gamma.setFromTriplets(coefficients_Gamma.begin(), coefficients_Gamma.end());
 
-    /* Fill the matrix A and the coefficients for the Vector b of the linear equation system. */
+    /* Fill the matrix A and record the seam edges. Pixel sampling happens once per patch afterwards. */
     std::vector<Eigen::Triplet<float, int> > coefficients_A;
-    std::vector<math::Vec3f> coefficients_b;
+    std::vector<SeamTerm> seam_terms;
     std::size_t A_row = 0;
     for (std::size_t i = 0; i < num_vertices; ++i) {
         for (std::size_t j = 0; j < labels[i].size(); ++j) {
@@ -228,13 +251,75 @@ global_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
                     coefficients_A.push_back(t1);
                     coefficients_A.push_back(t2);
 
-                    coefficients_b.push_back(calculate_difference(vertex_projection_infos, mesh, *texture_patches, seam_edges, label1, label2));
+                    SeamTerm term;
+                    term.label1 = label1;
+                    term.label2 = label2;
+                    term.edges = seam_edges;
+                    term.projections.resize(seam_edges.size());
+                    for (std::size_t edge_index = 0; edge_index < seam_edges.size(); ++edge_index) {
+                        std::vector<EdgeProjectionInfo> edge_projection_infos;
+                        find_mesh_edge_projections(vertex_projection_infos, seam_edges[edge_index], &edge_projection_infos);
+                        for (EdgeProjectionInfo const & info : edge_projection_infos) {
+                            int const label = texture_patches->at(info.texture_patch_id)->get_label();
+                            if (label != static_cast<int>(label1) && label != static_cast<int>(label2))
+                                continue;
+                            SeamSample sample;
+                            sample.patch_id = info.texture_patch_id;
+                            sample.label = label;
+                            sample.p1 = info.p1;
+                            sample.p2 = info.p2;
+                            term.projections[edge_index].push_back(sample);
+                        }
+                    }
+                    seam_terms.push_back(term);
 
                     ++A_row;
                 }
             }
         }
     }
+
+    std::vector<std::vector<SampleRef> > samples_by_patch(texture_patches->size());
+    for (std::size_t term_index = 0; term_index < seam_terms.size(); ++term_index) {
+        for (std::size_t edge_index = 0; edge_index < seam_terms[term_index].projections.size(); ++edge_index) {
+            for (std::size_t sample_index = 0; sample_index < seam_terms[term_index].projections[edge_index].size(); ++sample_index) {
+                SampleRef ref = {term_index, edge_index, sample_index};
+                std::size_t const patch_id = seam_terms[term_index].projections[edge_index][sample_index].patch_id;
+                samples_by_patch[patch_id].push_back(ref);
+            }
+        }
+    }
+
+    std::string sample_failure;
+    #pragma omp parallel for schedule(dynamic)
+#if !defined(_MSC_VER)
+    for (std::size_t patch_id = 0; patch_id < texture_patches->size(); ++patch_id) {
+#else
+    for (std::int64_t patch_id = 0; patch_id < static_cast<std::int64_t>(texture_patches->size()); ++patch_id) {
+#endif
+        if (samples_by_patch[patch_id].empty())
+            continue;
+
+        TexturePatch::Ptr texture_patch = texture_patches->at(patch_id);
+        try {
+            texture_patch->load_buffers();
+            for (SampleRef const & ref : samples_by_patch[patch_id]) {
+                SeamSample & sample = seam_terms[ref.term].projections[ref.edge][ref.sample];
+                sample.color = sample_edge(texture_patch, sample.p1, sample.p2);
+            }
+            texture_patch->release_buffers();
+        } catch (std::exception const & exception) {
+            texture_patch->release_buffers();
+            note_seam_failure(&sample_failure, exception.what());
+        }
+    }
+    if (!sample_failure.empty())
+        throw util::Exception(sample_failure);
+
+    std::vector<math::Vec3f> coefficients_b;
+    coefficients_b.reserve(seam_terms.size());
+    for (SeamTerm const & term : seam_terms)
+        coefficients_b.push_back(calculate_difference(mesh, term));
 
     std::size_t A_rows = A_row;
     assert(A_rows < static_cast<std::size_t>(std::numeric_limits<int>::max()));
@@ -311,29 +396,35 @@ global_seam_leveling(UniGraph const & graph, mve::TriangleMesh::ConstPtr mesh,
         texture_patch_counter.progress<SIMPLE>();
 
         TexturePatch::Ptr texture_patch = texture_patches->at(i);
+        try {
+            texture_patch->load_buffers();
 
-        int label = texture_patch->get_label();
-        std::vector<std::size_t> const & faces = texture_patch->get_faces();
-        std::vector<math::Vec3f> patch_adjust_values(faces.size() * 3, math::Vec3f(0.0f));
+            int label = texture_patch->get_label();
+            std::vector<std::size_t> const & faces = texture_patch->get_faces();
+            std::vector<math::Vec3f> patch_adjust_values(faces.size() * 3, math::Vec3f(0.0f));
 
-        /* Only adjust texture_patches originating form input images. */
-        if (label == 0) {
-            texture_patch->adjust_colors(patch_adjust_values);
-            texture_patch_counter.inc();
-            continue;
-        };
-
-        for (std::size_t j = 0; j < faces.size(); ++j) {
-            for (std::size_t k = 0; k < 3; ++k) {
-                std::size_t face_pos = faces[j] * 3 + k;
-                std::size_t vertex = mesh_faces[face_pos];
-                patch_adjust_values[j * 3 + k] = adjust_values[vertex].find(label)->second;
+            /* Only adjust texture_patches originating form input images. */
+            if (label != 0) {
+                for (std::size_t j = 0; j < faces.size(); ++j) {
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        std::size_t face_pos = faces[j] * 3 + k;
+                        std::size_t vertex = mesh_faces[face_pos];
+                        patch_adjust_values[j * 3 + k] = adjust_values[vertex].find(label)->second;
+                    }
+                }
             }
-        }
 
-        texture_patch->adjust_colors(patch_adjust_values);
+            texture_patch->adjust_colors(patch_adjust_values);
+            texture_patch->save_buffers();
+            texture_patch->release_buffers();
+        } catch (std::exception const & exception) {
+            texture_patch->release_buffers();
+            note_seam_failure(&sample_failure, exception.what());
+        }
         texture_patch_counter.inc();
     }
+    if (!sample_failure.empty())
+        throw util::Exception(sample_failure);
 }
 
 TEX_NAMESPACE_END

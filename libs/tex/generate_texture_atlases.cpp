@@ -7,11 +7,13 @@
  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
  */
 
-#include <set>
 #include <list>
 #include <iostream>
 #include <fstream>
+#include <sstream>
 
+#include <util/exception.h>
+#include <util/strings.h>
 #include <util/timer.h>
 #include <mve/image_tools.h>
 
@@ -20,6 +22,7 @@
 #include "histogram.h"
 #include "texture_patch.h"
 #include "texture_atlas.h"
+#include "material_lib.h"
 
 #define PREF_TEXTURE_SIZE (4 * 1024)
 #define MIN_TEXTURE_SIZE (256)
@@ -32,24 +35,24 @@ TEX_NAMESPACE_BEGIN
   * of the maximal possible texture atlas size.
   */
 unsigned int
-calculate_texture_size(std::list<TexturePatch::ConstPtr> const & texture_patches, Settings const & settings) {
+calculate_texture_size(std::list<TexturePatch::Ptr> const & texture_patches, Settings const & settings) {
     unsigned int size = settings.max_texture_size;
 
     while (true) {
-        unsigned int total_area = 0;
+        std::size_t total_area = 0;
         unsigned int max_width = 0;
         unsigned int max_height = 0;
         unsigned int padding = size >> 7;
 
-        for (TexturePatch::ConstPtr texture_patch : texture_patches) {
+        for (TexturePatch::Ptr const & texture_patch : texture_patches) {
             unsigned int width = texture_patch->get_width() + 2 * padding;
             unsigned int height = texture_patch->get_height() + 2 * padding;
 
             max_width = std::max(max_width, width);
             max_height = std::max(max_height, height);
 
-            unsigned int area = width * height;
-            unsigned int waste = area - texture_patch->get_size();
+            std::size_t const area = std::size_t(width) * std::size_t(height);
+            std::size_t const waste = area - static_cast<std::size_t>(texture_patch->get_size());
 
             /* Only consider patches where the information dominates padding. */
             if (static_cast<double>(waste) / texture_patch->get_size() > 1.0) {
@@ -66,7 +69,7 @@ calculate_texture_size(std::list<TexturePatch::ConstPtr> const & texture_patches
         if (size > PREF_TEXTURE_SIZE &&
             max_width < PREF_TEXTURE_SIZE &&
             max_height < PREF_TEXTURE_SIZE &&
-            total_area / (PREF_TEXTURE_SIZE * PREF_TEXTURE_SIZE) < 8) {
+            total_area / (std::size_t(PREF_TEXTURE_SIZE) * PREF_TEXTURE_SIZE) < 8) {
             size = PREF_TEXTURE_SIZE;
             continue;
         }
@@ -76,7 +79,7 @@ calculate_texture_size(std::list<TexturePatch::ConstPtr> const & texture_patches
         }
 
         if (max_height < size / 2 && max_width < size / 2 &&
-            static_cast<double>(total_area) / (size * size) < 0.2) {
+            static_cast<double>(total_area) / (std::size_t(size) * size) < 0.2) {
             size = size / 2;
             continue;
         }
@@ -85,24 +88,29 @@ calculate_texture_size(std::list<TexturePatch::ConstPtr> const & texture_patches
     }
 }
 
-bool comp(TexturePatch::ConstPtr first, TexturePatch::ConstPtr second) {
+bool comp(TexturePatch::Ptr first, TexturePatch::Ptr second) {
     return first->get_size() > second->get_size();
 }
 
 void
-generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
-    Settings const & settings, std::vector<TextureAtlas::Ptr> * texture_atlases, mve::ImageType type, bool grayscale) {
+patch_does_not_fit(TexturePatch::ConstPtr texture_patch, int max_texture_size) {
+    std::stringstream message;
+    message << "Texture patch (" << texture_patch->get_width() << "x"
+        << texture_patch->get_height() << ") does not fit into an atlas of max texture size "
+        << max_texture_size;
+    throw util::Exception(message.str());
+}
 
-    std::list<TexturePatch::ConstPtr> texture_patches;
+void
+generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
+    Settings const & settings, std::vector<TextureAtlas::Ptr> * texture_atlases,
+    mve::ImageType type, bool grayscale, std::string const & out_prefix) {
+
+    std::list<TexturePatch::Ptr> texture_patches;
 
     while (!orig_texture_patches->empty()) {
         TexturePatch::Ptr texture_patch = orig_texture_patches->back();
         orig_texture_patches->pop_back();
-
-        if (settings.tone_mapping != TONE_MAPPING_NONE) {
-            mve::image::gamma_correct(texture_patch->get_image(), 1.0f / 2.2f);
-        }
-
         texture_patches.push_back(texture_patch);
     }
 
@@ -112,6 +120,14 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
     texture_patches.sort(comp);
     std::cout << "done." << std::endl;
 
+    for (TexturePatch::Ptr const & texture_patch : texture_patches) {
+        if (texture_patch->get_width() > settings.max_texture_size
+            || texture_patch->get_height() > settings.max_texture_size) {
+            patch_does_not_fit(texture_patch, settings.max_texture_size);
+        }
+    }
+
+    bool const gamma = settings.tone_mapping != TONE_MAPPING_NONE;
     std::size_t const total_num_patches = texture_patches.size();
     std::size_t remaining_patches = texture_patches.size();
 #if !defined(_WIN32)
@@ -131,7 +147,8 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
         TextureAtlas::Ptr texture_atlas = texture_atlases->back();
 
         /* Try to insert each of the texture patches into the texture atlas. */
-        std::list<TexturePatch::ConstPtr>::iterator it = texture_patches.begin();
+        std::size_t inserted = 0;
+        std::list<TexturePatch::Ptr>::iterator it = texture_patches.begin();
         for (; it != texture_patches.end();) {
             std::size_t done_patches = total_num_patches - remaining_patches;
             int precent = static_cast<float>(done_patches)
@@ -143,17 +160,29 @@ generate_texture_atlases(std::vector<TexturePatch::Ptr> * orig_texture_patches,
                  << precent << "%... " << std::flush;
             }
 
-            if (texture_atlas->insert(*it)) {
+            if (texture_atlas->insert(*it, gamma)) {
                 it = texture_patches.erase(it);
                 remaining_patches -= 1;
+                inserted += 1;
             } else {
                 ++it;
             }
+        }
+
+        if (inserted == 0) {
+            texture_atlases->pop_back();
+            patch_does_not_fit(texture_patches.front(), settings.max_texture_size);
         }
 // #if !defined(_MSC_VER)
 //         #pragma omp task
 // #endif
         texture_atlas->finalize();
+        if (texture_atlas->is_grayscale())
+            texture_atlas->flatten_grayscale();
+        std::string const material_name = std::string("material")
+            + util::string::get_filled(texture_atlases->size() - 1, 4);
+        texture_atlas->set_map_name(save_material_map(out_prefix, material_name, texture_atlas->get_image()));
+        texture_atlas->release_image();
     }
 
     std::cout << "\r\tWorking on atlas " << texture_atlases->size()

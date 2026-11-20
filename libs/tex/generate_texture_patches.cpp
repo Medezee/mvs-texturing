@@ -7,9 +7,15 @@
  * of the BSD 3-Clause license. See the LICENSE.txt file for details.
  */
 
-#include <set>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <list>
+#include <set>
+#include <sstream>
 
+#include <util/exception.h>
+#include <util/file_system.h>
 #include <util/timer.h>
 #include <mve/image_tools.h>
 #include <Eigen/SparseCore>
@@ -75,6 +81,65 @@ struct TexturePatchCandidate {
     TexturePatch::Ptr texture_patch;
 };
 
+void
+note_failure(std::string * failure, std::string const & message) {
+    #pragma omp critical (patch_commit)
+    {
+        if (failure->empty())
+            *failure = message;
+    }
+}
+
+bool
+failed(std::string const * failure) {
+    bool stop = false;
+    #pragma omp critical (patch_commit)
+    {
+        stop = !failure->empty();
+    }
+    return stop;
+}
+
+std::size_t
+commit_patch(TexturePatch::Ptr patch, Settings const & settings,
+    std::vector<TexturePatch::Ptr> * texture_patches, std::string * failure) {
+    std::size_t id;
+    #pragma omp critical (patch_commit)
+    {
+        if (!failure->empty()) {
+            id = static_cast<std::size_t>(-1);
+        } else {
+            id = texture_patches->size();
+            texture_patches->push_back(TexturePatch::Ptr());
+        }
+    }
+    if (id == static_cast<std::size_t>(-1))
+        return id;
+
+    std::stringstream filename;
+    filename << "patch-" << id << ".bin";
+    patch->set_storage_path(util::fs::join_path(settings.patch_storage_dir, filename.str()));
+
+    /* Write outside the lock. A multi-gigabyte patch must not stall the other views. */
+    try {
+        patch->save_buffers();
+    } catch (std::exception const & exception) {
+        note_failure(failure, exception.what());
+    }
+    patch->release_buffers();
+
+    #pragma omp critical (patch_commit)
+    {
+        texture_patches->at(id) = patch;
+    }
+    return id;
+}
+
+TexturePatchCandidate
+empty_candidate(void) {
+    return TexturePatchCandidate();
+}
+
 /** Create a TexturePatchCandidate by calculating the faces' bounding box
  * projected into the view,
  *  relative texture coordinates and extacting the texture views relevant part
@@ -82,11 +147,16 @@ struct TexturePatchCandidate {
 TexturePatchCandidate
 generate_candidate(int label, TextureView const & texture_view,
     std::vector<std::size_t> const & faces, mve::TriangleMesh::ConstPtr mesh,
-    Settings const & settings) {
+    Settings const & settings, std::string * reject_reason) {
 
     mve::ImageBase::Ptr view_image = texture_view.get_image();
-    int min_x = view_image->width(), min_y = view_image->height();
-    int max_x = 0, max_y = 0;
+    int const image_width = view_image->width();
+    int const image_height = view_image->height();
+    int min_x = image_width;
+    int min_y = image_height;
+    int max_x = 0;
+    int max_y = 0;
+    bool non_finite = false;
 
     mve::TriangleMesh::FaceList const & mesh_faces = mesh->get_faces();
     mve::TriangleMesh::VertexList const & vertices = mesh->get_vertices();
@@ -96,8 +166,17 @@ generate_candidate(int label, TextureView const & texture_view,
         for (std::size_t j = 0; j < 3; ++j) {
             math::Vec3f vertex = vertices[mesh_faces[faces[i] * 3 + j]];
             math::Vec2f pixel = texture_view.get_pixel_coords(vertex);
-
             texcoords.push_back(pixel);
+
+            bool const in_int_range = std::isfinite(pixel[0]) && std::isfinite(pixel[1])
+                && pixel[0] >= static_cast<float>(std::numeric_limits<int>::min())
+                && pixel[0] <= static_cast<float>(std::numeric_limits<int>::max())
+                && pixel[1] >= static_cast<float>(std::numeric_limits<int>::min())
+                && pixel[1] <= static_cast<float>(std::numeric_limits<int>::max());
+            if (!in_int_range) {
+                non_finite = true;
+                continue;
+            }
 
             min_x = std::min(static_cast<int>(std::floor(pixel[0])), min_x);
             min_y = std::min(static_cast<int>(std::floor(pixel[1])), min_y);
@@ -106,20 +185,29 @@ generate_candidate(int label, TextureView const & texture_view,
         }
     }
 
-    /* Check for valid projections/erroneous labeling files. */
-    assert(min_x >= 0);
-    assert(min_y >= 0);
-    assert(max_x < view_image->width());
-    assert(max_y < view_image->height());
+    if (non_finite || max_x < 0 || max_y < 0 || min_x >= image_width || min_y >= image_height)
+        return empty_candidate();
 
-    int width = max_x - min_x + 1;
-    int height = max_y - min_y + 1;
+    min_x = std::max(min_x, 0);
+    min_y = std::max(min_y, 0);
+    max_x = std::min(max_x, image_width - 1);
+    max_y = std::min(max_y, image_height - 1);
 
-    /* Add border and adjust min accordingly. */
-    width += 2 * texture_patch_border;
-    height += 2 * texture_patch_border;
+    int const face_width = max_x - min_x + 1;
+    int const face_height = max_y - min_y + 1;
+    int const width = face_width + 2 * texture_patch_border;
+    int const height = face_height + 2 * texture_patch_border;
     min_x -= texture_patch_border;
     min_y -= texture_patch_border;
+
+    std::int64_t const pixel_values = std::int64_t(width) * std::int64_t(height) * 3;
+    if (width <= 0 || height <= 0 || pixel_values > std::numeric_limits<int>::max()) {
+        std::stringstream message;
+        message << "Texture patch crop " << width << "x" << height
+            << " exceeds the image index limit";
+        *reject_reason = message.str();
+        return empty_candidate();
+    }
 
     /* Calculate the relative texcoords. */
     math::Vec2f min(min_x, min_y);
@@ -154,7 +242,8 @@ generate_candidate(int label, TextureView const & texture_view,
 bool fill_hole(std::vector<std::size_t> const & hole, UniGraph const & graph,
     mve::TriangleMesh::ConstPtr mesh, mve::MeshInfo const & mesh_info,
     std::vector<std::vector<VertexProjectionInfo> > * vertex_projection_infos,
-    std::vector<TexturePatch::Ptr> * texture_patches) {
+    std::vector<TexturePatch::Ptr> * texture_patches,
+    Settings const & settings, std::string * failure) {
 
     mve::TriangleMesh::FaceList const & mesh_faces = mesh->get_faces();
     mve::TriangleMesh::VertexList const & vertices = mesh->get_vertices();
@@ -436,12 +525,9 @@ bool fill_hole(std::vector<std::size_t> const & hole, UniGraph const & graph,
     mve::FloatImage::Ptr image = mve::FloatImage::create(image_size, image_size, 3);
     //DEBUG image->fill_color(*math::Vec4uc(0, 255, 0, 255));
     TexturePatch::Ptr texture_patch = TexturePatch::create(0, hole, texcoords, image);
-    std::size_t texture_patch_id;
-    #pragma omp critical
-    {
-        texture_patches->push_back(texture_patch);
-        texture_patch_id = texture_patches->size() - 1;
-    }
+    std::size_t const texture_patch_id = commit_patch(texture_patch, settings, texture_patches, failure);
+    if (texture_patch_id == static_cast<std::size_t>(-1))
+        return false;
 
     for (std::size_t j = 0; j < num_vertices; ++j) {
         std::size_t const vertex_id = l2g[j];
@@ -473,7 +559,9 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
     mve::TriangleMesh::VertexList const & vertices = mesh->get_vertices();
     vertex_projection_infos->resize(vertices.size());
 
-    std::size_t num_patches = 0;
+    if (settings.patch_storage_dir.empty())
+        throw util::Exception("Patch storage directory is not set");
+    std::string failure;
 
     std::cout << "\tRunning... " << std::flush;
     #pragma omp parallel for schedule(dynamic)
@@ -482,6 +570,8 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
 #else
     for (std::int64_t i = 0; i < texture_views->size(); ++i) {
 #endif
+        if (failed(&failure))
+            continue;
 
         std::vector<std::vector<std::size_t> > subgraphs;
         int const label = i + 1;
@@ -491,7 +581,16 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
         texture_view->load_image();
         std::list<TexturePatchCandidate> candidates;
         for (std::size_t j = 0; j < subgraphs.size(); ++j) {
-            candidates.push_back(generate_candidate(label, *texture_view, subgraphs[j], mesh, settings));
+            std::string reject_reason;
+            TexturePatchCandidate candidate = generate_candidate(label, *texture_view,
+                subgraphs[j], mesh, settings, &reject_reason);
+            if (!reject_reason.empty()) {
+                note_failure(&failure, reject_reason);
+                continue;
+            }
+            if (candidate.texture_patch == NULL)
+                continue;
+            candidates.push_back(candidate);
         }
         texture_view->release_image();
 
@@ -523,13 +622,10 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
 
         it = candidates.begin();
         for (; it != candidates.end(); ++it) {
-            std::size_t texture_patch_id;
-
-            #pragma omp critical
-            {
-                texture_patches->push_back(it->texture_patch);
-                texture_patch_id = num_patches++;
-            }
+            std::size_t const texture_patch_id = commit_patch(it->texture_patch,
+                settings, texture_patches, &failure);
+            if (texture_patch_id == static_cast<std::size_t>(-1))
+                continue;
 
             std::vector<std::size_t> const & faces = it->texture_patch->get_faces();
             std::vector<math::Vec2f> const & texcoords = it->texture_patch->get_texcoords();
@@ -551,6 +647,9 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
 
     merge_vertex_projection_infos(vertex_projection_infos);
 
+    if (!failure.empty())
+        throw util::Exception(failure);
+
     {
         std::vector<std::size_t> unseen_faces;
         std::vector<std::vector<std::size_t> > subgraphs;
@@ -567,12 +666,10 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
             bool success = false;
             if (settings.hole_filling) {
                 success = fill_hole(subgraph, graph, mesh, mesh_info,
-                    vertex_projection_infos, texture_patches);
+                    vertex_projection_infos, texture_patches, settings, &failure);
             }
 
-            if (success) {
-                num_patches += 1;
-            } else {
+            if (!success) {
                 if (settings.keep_unseen_faces) {
                     #pragma omp critical
                     unseen_faces.insert(unseen_faces.end(),
@@ -580,6 +677,9 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
                 }
             }
         }
+
+        if (!failure.empty())
+            throw util::Exception(failure);
 
         if (!unseen_faces.empty()) {
             mve::FloatImage::Ptr image = mve::FloatImage::create(3, 3, 3);
@@ -590,8 +690,10 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
             }
             TexturePatch::Ptr texture_patch
                 = TexturePatch::create(0, unseen_faces, texcoords, image);
-            texture_patches->push_back(texture_patch);
-            std::size_t texture_patch_id = texture_patches->size() - 1;
+            std::size_t const texture_patch_id = commit_patch(texture_patch,
+                settings, texture_patches, &failure);
+            if (!failure.empty())
+                throw util::Exception(failure);
 
             for (std::size_t i = 0; i < unseen_faces.size(); ++i) {
                 std::size_t const face_id = unseen_faces[i];
@@ -611,7 +713,7 @@ generate_texture_patches(UniGraph const & graph, mve::TriangleMesh::ConstPtr mes
     merge_vertex_projection_infos(vertex_projection_infos);
 
     std::cout << "done. (Took " << timer.get_elapsed_sec() << "s)" << std::endl;
-    std::cout << "\t" << num_patches << " texture patches." << std::endl;
+    std::cout << "\t" << texture_patches->size() << " texture patches." << std::endl;
 }
 
 TEX_NAMESPACE_END

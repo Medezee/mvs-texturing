@@ -10,6 +10,7 @@
 #ifndef TEX_TEXTUREPATCH_HEADER
 #define TEX_TEXTUREPATCH_HEADER
 
+#include <string>
 #include <vector>
 
 #include <math/vector.h>
@@ -36,6 +37,9 @@ class TexturePatch {
         int label;
         Faces faces;
         Texcoords texcoords;
+        int width;
+        int height;
+        std::string storage_path;
         mve::FloatImage::Ptr image;
         mve::ByteImage::Ptr validity_mask;
         mve::ByteImage::Ptr blending_mask;
@@ -76,6 +80,12 @@ class TexturePatch {
         std::pair<float, float> get_min_max(void) const;
 
         void release_blending_mask(void);
+        void set_storage_path(std::string const & path);
+        std::string const & get_storage_path(void) const;
+        void load_buffers(void);
+        void save_buffers(void);
+        void release_buffers(void);
+        void rebuild_blending_mask(void);
         void prepare_blending_mask(std::size_t strip_width);
 
         void erode_validity_mask(void);
@@ -111,12 +121,22 @@ TexturePatch::get_label(void) const {
 
 inline int
 TexturePatch::get_width(void) const {
-    return image->width();
+    return width;
 }
 
 inline int
 TexturePatch::get_height(void) const {
-    return image->height();
+    return height;
+}
+
+inline void
+TexturePatch::set_storage_path(std::string const & path) {
+    storage_path = path;
+}
+
+inline std::string const &
+TexturePatch::get_storage_path(void) const {
+    return storage_path;
 }
 
 inline mve::FloatImage::Ptr

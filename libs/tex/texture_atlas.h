@@ -11,6 +11,7 @@
 #define TEX_TEXTUREATLAS_HEADER
 
 
+#include <string>
 #include <vector>
 
 #include <util/exception.h>
@@ -45,6 +46,7 @@ class TextureAtlas {
 
         mve::ImageBase::Ptr image;
         mve::ByteImage::Ptr validity_mask;
+        std::string map_name;
 
         RectangularBin::Ptr bin;
 
@@ -63,9 +65,13 @@ class TextureAtlas {
         Texcoords const & get_texcoords(void) const;
         mve::ImageBase::Ptr get_image(void) const;
 
-        bool insert(TexturePatch::ConstPtr texture_patch);
+        bool insert(TexturePatch::Ptr texture_patch, bool gamma);
 
         void finalize(void);
+        void flatten_grayscale(void);
+        void release_image(void);
+        void set_map_name(std::string const & name);
+        std::string const & get_map_name(void) const;
         bool is_grayscale();
 };
 
@@ -100,6 +106,21 @@ TextureAtlas::get_image(void) const {
 inline bool
 TextureAtlas::is_grayscale(){
     return grayscale;
+}
+
+inline void
+TextureAtlas::release_image(void) {
+    image.reset();
+}
+
+inline void
+TextureAtlas::set_map_name(std::string const & name) {
+    map_name = name;
+}
+
+inline std::string const &
+TextureAtlas::get_map_name(void) const {
+    return map_name;
 }
 
 #endif /* TEX_TEXTUREATLAS_HEADER */
