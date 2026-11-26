@@ -95,6 +95,7 @@ struct Settings {
     bool nadir_mode = false;
 
     int max_texture_size = 8 * 1024;
+    std::string patch_storage_dir;
 };
 
 TEX_NAMESPACE_END

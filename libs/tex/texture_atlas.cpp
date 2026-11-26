@@ -80,7 +80,7 @@ typedef std::vector<std::pair<int, int> > PixelVector;
 typedef std::set<std::pair<int, int> > PixelSet;
 
 bool
-TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
+TextureAtlas::insert(TexturePatch::Ptr texture_patch, bool gamma) {
     if (finalized) {
         throw util::Exception("No insertion possible, TextureAtlas already finalized");
     }
@@ -93,9 +93,11 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
     Rect<int> rect(0, 0, width, height);
     if (!bin->insert(&rect)) return false;
 
+    texture_patch->load_buffers();
+    if (gamma)
+        mve::image::gamma_correct(texture_patch->get_image(), 1.0f / 2.2f);
+
     /* Update texture atlas and its validity mask. */
-
-
     if (image->get_type() == mve::IMAGE_TYPE_FLOAT){
         copy_into<float>(texture_patch->get_image(), rect.min_x, rect.min_y, std::dynamic_pointer_cast<mve::FloatImage>(image), padding);
     }else if (image->get_type() == mve::IMAGE_TYPE_UINT16){
@@ -109,7 +111,14 @@ TextureAtlas::insert(TexturePatch::ConstPtr texture_patch) {
     }
 
     mve::ByteImage::ConstPtr patch_validity_mask = texture_patch->get_validity_mask();
+    mve::ByteImage::Ptr synthetic_validity;
+    if (patch_validity_mask == NULL) {
+        synthetic_validity = mve::ByteImage::create(texture_patch->get_width(), texture_patch->get_height(), 1);
+        synthetic_validity->fill(255);
+        patch_validity_mask = synthetic_validity;
+    }
     copy_into<uint8_t>(patch_validity_mask, rect.min_x, rect.min_y, validity_mask, padding);
+    texture_patch->release_buffers();
 
     TexturePatch::Faces const & patch_faces = texture_patch->get_faces();
     TexturePatch::Texcoords const & patch_texcoords = texture_patch->get_texcoords();
@@ -274,6 +283,33 @@ TextureAtlas::merge_texcoords() {
         }
     }
 
+}
+
+template <typename T>
+typename mve::Image<T>::Ptr
+condense_grayscale(typename mve::Image<T>::ConstPtr image) {
+    if (image == NULL)
+        throw std::invalid_argument("Null image given");
+    if (image->channels() != 3)
+        throw std::invalid_argument("Image must be in RGB");
+
+    typename mve::Image<T>::Ptr out(mve::Image<T>::create());
+    out->allocate(image->width(), image->height(), 1);
+    int const pixels = image->get_pixel_amount();
+    for (int i = 0; i < pixels; ++i)
+        out->at(i, 0) = image->at(i, 0);
+    return out;
+}
+
+void
+TextureAtlas::flatten_grayscale(void) {
+    if (image->get_type() == mve::IMAGE_TYPE_FLOAT) {
+        image = condense_grayscale<float>(std::dynamic_pointer_cast<mve::FloatImage>(image));
+    } else if (image->get_type() == mve::IMAGE_TYPE_UINT16) {
+        image = condense_grayscale<uint16_t>(std::dynamic_pointer_cast<mve::RawImage>(image));
+    } else {
+        image = condense_grayscale<uint8_t>(std::dynamic_pointer_cast<mve::ByteImage>(image));
+    }
 }
 
 void

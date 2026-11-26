@@ -80,6 +80,16 @@ By starting the application without any parameters and you will get a
 description of the expected file formats and optional parameters.
 
 
+Texture memory
+--------------------------------------------------------------------------------
+
+Texture patches and finished atlas pages are kept on disk under the `tmp`
+directory next to the output, instead of all being resident at once. The
+command line is unchanged. See docs/overview.md for what changed and how a run
+proceeds, and docs/out-of-core-patches.md for the file layout, the memory
+peak, and what happens when the disk fills up.
+
+
 Troubleshooting
 --------------------------------------------------------------------------------
 
